@@ -47,25 +47,25 @@ class ModelRegistry:
 
     def _load_edit(self):
         from diffusers import StableDiffusion3Pipeline
-        from finedits import FINEdits
+        from flowid import FlowID
         pipe = StableDiffusion3Pipeline.from_pretrained(
             "stabilityai/stable-diffusion-3-medium-diffusers",
             torch_dtype=DTYPE,
             token=os.getenv("HUGGING_FACE_TOKEN")
         )
-        image_editor = FINEdits(pipe)
+        image_editor = FlowID(pipe)
         return image_editor
 
     def _load_edit_klein(self):
-        # Whole pipeline, kept on the CPU like SD3's for FINEdits: it moves the parts it needs.
+        # Whole pipeline, kept on the CPU like SD3's for FlowID: it moves the parts it needs.
         from diffusers import Flux2KleinPipeline
-        from finedits_klein import FINEditsKlein
+        from flowid_klein import FlowIDKlein
         pipe = Flux2KleinPipeline.from_pretrained(
             "black-forest-labs/FLUX.2-klein-base-4B",
             torch_dtype=DTYPE,
             token=os.getenv("HUGGING_FACE_TOKEN")
         )
-        image_editor = FINEditsKlein(pipe)
+        image_editor = FlowIDKlein(pipe)
         return image_editor
 
     def _load_flux2klein(self):

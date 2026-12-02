@@ -53,7 +53,7 @@ frontend/src/
 │   ├── ModelsPanel.jsx      # Settings panel list: which models are on disk, download + progress
 │   ├── HistoryStrip.jsx     # Thumbnails of a mode's past results, under the result card
 │   └── modes/
-│       ├── Edit.jsx             # 'edit': two-step FINEdits flow (train+invert, then slider edits)
+│       ├── Edit.jsx             # 'edit': two-step FlowID flow (train+invert, then slider edits)
 │       ├── EditKlein.jsx        # 'edit-klein': Edit.jsx on FLUX.2 klein base (/generate-klein, /edit-klein)
 │       ├── Flux2Klein.jsx       # 'flux2klein': prompt + optional reference images
 │       ├── Identity.jsx         # 'identity': batch face embedding; its Result is the faces
@@ -72,8 +72,8 @@ frontend/src/
 server/
 ├── app.py                   # All FastAPI routes + SPA static mount
 ├── model_registry.py        # Single-slot GPU model cache (see below)
-├── finedits.py              # FINEdits class — SD3 edit pipeline
-├── finedits_klein.py        # FINEditsKlein — finedits.py ported to FLUX.2 klein base 4B (see below)
+├── flowid.py              # FlowID class — SD3 edit pipeline
+├── flowid_klein.py        # FlowIDKlein — flowid.py ported to FLUX.2 klein base 4B (see below)
 ├── flux2klein_vp.py         # Vendored/modified diffusers Flux2 Klein pipeline (VP-SDE sampler;
 │                              `init_image` + `strength` start it part-way, for SDEdit)
 ├── identity.py              # Face detection + embedding model (insightface/ONNX)
@@ -147,7 +147,7 @@ To add a mode: drop a new file under `components/modes/`, register it in the `MO
 
 `model_registry.py` holds **one model on the GPU at a time** ('edit', 'edit-klein', 'flux2klein', 'identity', 'remove-background', 'sam3'). `registry.acquire(name)` unloads the current model and loads the requested one. Consequences:
 
-- Switching modes evicts the FINEdits instance, destroying the fine-tuned transformer + `zts_ref` — a subsequent `/edit` hits a fresh instance and 500s. The frontend's `restoreState` asks `/health` (`trained`) every time the mode is opened, so the slider step is only offered while that state exists.
+- Switching modes evicts the FlowID instance, destroying the fine-tuned transformer + `zts_ref` — a subsequent `/edit` hits a fresh instance and 500s. The frontend's `restoreState` asks `/health` (`trained`) every time the mode is opened, so the slider step is only offered while that state exists.
 - The lock only guards load/swap, not use. What keeps two requests off the GPU at once is `jobs.py`: every ML route queues its work there, and a single worker thread runs the queue in order.
 
 ### Job queue (server)
@@ -156,9 +156,9 @@ To add a mode: drop a new file under `components/modes/`, register it in the `MO
 
 ---
 
-## ML pipeline (finedits.py)
+## ML pipeline (flowid.py)
 
-`FINEdits` wraps SD3 Medium and implements the FINEdits algorithm:
+`FlowID` wraps SD3 Medium and implements the FlowID algorithm:
 
 1. **`ft_invert(img, prompt, num_train_steps, num_inversion_steps)`** — called on `/generate`
    - Encodes image to VAE latent `z0`
@@ -199,7 +199,7 @@ The fine-tuned transformer state persists in memory between `/generate` and subs
 | `DELETE /jobs/{id}` | — | `{ ok }` — cancel |
 | `GET /models` | — | `[{ name, label, modes, status, size, done, total, error }]` — see Models on disk |
 | `POST /models/{name}/download` | — | `{ ok }` — starts the download; poll `GET /models` |
-| `GET /health` | — | `{"status": "ready" \| "loading", "device": "cuda" \| "mps", "model": <registry name> \| null, "trained": bool}` (`trained`: the loaded FINEdits instance holds an inversion); 503 if CPU-only |
+| `GET /health` | — | `{"status": "ready" \| "loading", "device": "cuda" \| "mps", "model": <registry name> \| null, "trained": bool}` (`trained`: the loaded FlowID instance holds an inversion); 503 if CPU-only |
 
 Every ML route takes `?job=1` (see Job queue). A failure of the work comes back as `500 {"detail": "<ExceptionType>: <message>"}`, which `lib/api.js` turns into the `Error` message the UI shows. Flux prompt embeddings are cached per prompt (`_flux_embed`), so a repeated prompt doesn't swap the text encoder back in. `/identity` stores every face of an image: the best one under the image's sha256 (as before), the others as `<sha>_<n>`, all sharing one original file.
 
@@ -207,11 +207,11 @@ Result images get imgbox EXIF tags (Software + DateTime) via `_save_with_exif`.
 
 ---
 
-## FlowID klein (finedits_klein.py, modes/EditKlein.jsx)
+## FlowID klein (flowid_klein.py, modes/EditKlein.jsx)
 
-`finedits.py` copied verbatim and ported to `Flux2KleinPipeline` (base 4B, whole pipeline on the
-CPU, parts moved in as FINEdits does): latents stay 4D (patchified + batch-normed,
-B×128×H/16×W/16) so FINEdits' loops and masks are unchanged, and `_transformer` packs them into
+`flowid.py` copied verbatim and ported to `Flux2KleinPipeline` (base 4B, whole pipeline on the
+CPU, parts moved in as FlowID does): latents stay 4D (patchified + batch-normed,
+B×128×H/16×W/16) so FlowID' loops and masks are unchanged, and `_transformer` packs them into
 tokens with their position ids and passes the timestep in [0, 1]. The schedule is klein's
 (`compute_empirical_mu` shift), CFG is 4. Training uses gradient checkpointing; with less than
 `FULL_FINETUNE_MIN_VRAM` (40 GB) it trains a LoRA (`LORA_RANK`, `LORA_LR`, every projection of
@@ -266,7 +266,7 @@ own** — `build_tracker` is called with `with_backbone=False`, so `predictor.se
 
 The per-image `inference_state` is cached on the segmenter, keyed by an md5 of the pixel
 buffer, so successive clicks on the same image only re-run the mask decoder. Mode switching
-evicts the instance and drops that cache (it is rebuilt on the next call — unlike FINEdits,
+evicts the instance and drops that cache (it is rebuilt on the next call — unlike FlowID,
 nothing is lost but time).
 
 Clicks need no Run step: each one POSTs to `/sam3` (synchronously — see Job queue) and the

@@ -1,28 +1,11 @@
-# FINEdits (finedits.py) on FLUX.2 [klein] base 4B instead of SD3 Medium: same algorithm,
-# with the klein pipeline's prompt encoding, VAE, token packing and schedule.
-import numpy as np
 import torch
-from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu
+from diffusers.image_processor import VaeImageProcessor
 import torch.nn.functional as F
 from copy import deepcopy
 import gc
 from torchvision.transforms.functional import gaussian_blur
 from progress import ptqdm
 from device import DEVICE, DTYPE, empty_cache
-
-# Full fine-tuning with 8-bit Adam holds the 3.9B weights, their grads and the optimizer
-# state: ~22 GB before activations. Smaller GPUs train a LoRA adapter instead.
-FULL_FINETUNE_MIN_VRAM = 40e9
-LORA_RANK = 32
-LORA_LR = 1e-4
-# Every linear projection of the 5 double-stream and 20 single-stream blocks (attention and MLP).
-LORA_TARGETS = (
-    r".*\.attn\.(to_q|to_k|to_v|to_out\.0|add_q_proj|add_k_proj|add_v_proj|to_add_out|to_qkv_mlp_proj)"
-    r"|single_transformer_blocks\.\d+\.attn\.to_out"
-    r"|.*\.(ff|ff_context)\.(linear_in|linear_out)"
-)
-# Chat-template tokens ("<|im_start|>user\n") ahead of the prompt's own in the text embeddings.
-PROMPT_OFFSET = 3
 
 def logit_sampler(mean_logit : float = 0, std_logit : float = 1, batch_size : int = 10, device : str = DEVICE, dtype = DTYPE):
     u = torch.normal(mean=mean_logit, std=std_logit, size=(batch_size,), device=device, dtype = dtype)
@@ -35,7 +18,7 @@ def kmeans_mask(map_tensor):
     mask = torch.from_numpy(km.labels_.reshape(map_tensor.shape)).float()
     return mask if km.cluster_centers_[0] < km.cluster_centers_[1] else 1-mask
 
-class FINEditsKlein:
+class FlowID:
     def __init__(self,pipe):
         self.pipe = pipe
         self.transformer_copy = deepcopy(pipe.transformer).to("cpu")
@@ -60,8 +43,8 @@ class FINEditsKlein:
                 indexes = [indexes[-1]]
             return find_indexes(prompt_token_list,indexes,concept)
 
-        tokens = self.pipe.tokenizer.encode(prompt)
-        prompt_token_list = [self.pipe.tokenizer.decode([token]) for token in tokens]
+        tokens = self.pipe.tokenizer_3.encode(prompt)
+        prompt_token_list = [self.pipe.tokenizer_3.decode([token]) for token in tokens]
 
         idxs = find_indexes(prompt_token_list,[0],concept.replace(" ","").replace(",","").replace(".",""))
         
@@ -69,44 +52,40 @@ class FINEditsKlein:
 
     @torch.no_grad()
     def _prepare_z0(self,img):
-        # Kept as the pipeline's 4D latents (patchified, batch-normed: B, 128, H/16, W/16) so the
-        # loops below stay FINEdits'; they are packed into tokens only for the transformer.
         self.pipe.vae.to(DEVICE)
-        img = self.pipe.image_processor.preprocess(img, height=img.height, width=img.width)
+        image_processor = VaeImageProcessor(vae_scale_factor=8, vae_latent_channels=16)
+        img = image_processor.preprocess(img)
         image = img.to(device=DEVICE, dtype = DTYPE)
-        init_latents = self.pipe._encode_vae_image(image, generator=None)
+        init_latents = self.pipe.vae.encode(image).latent_dist.sample(None)
+        init_latents = (init_latents - self.pipe.vae.config.shift_factor) * self.pipe.vae.config.scaling_factor
         z0 = torch.cat([init_latents], dim=0)
-        self.latent_ids = self.pipe._prepare_latent_ids(z0).to(DEVICE)
         self.pipe.vae.cpu()
         return z0
-
+        
     @torch.no_grad()
     def _prepare_prompt_embeds(self,prompt,neg_prompt=""):
-        # klein has no pooled embedding; the text position ids take its place in the pair.
         self.pipe.text_encoder.to(DEVICE)
-        prompt_embeds, text_ids = self.pipe.encode_prompt(prompt=prompt, device=DEVICE)
-        negative_prompt_embeds, _ = self.pipe.encode_prompt(prompt=neg_prompt, device=DEVICE)
+        self.pipe.text_encoder_2.to(DEVICE)
+        self.pipe.text_encoder_3.to(DEVICE)
+        prompt_embeds, negative_prompt_embeds, pooled_prompt_embeds, negative_pooled_prompt_embeds = self.pipe.encode_prompt(
+                prompt=prompt,
+                prompt_2=prompt,
+                prompt_3=prompt,
+                negative_prompt=neg_prompt,
+                negative_prompt_2=neg_prompt,
+                negative_prompt_3=neg_prompt,
+                device=DEVICE,
+            )
 
         prompt_embeds = torch.cat([negative_prompt_embeds,prompt_embeds],dim=0)
+        pooled_prompt_embeds = torch.cat([negative_pooled_prompt_embeds,pooled_prompt_embeds],dim=0)
 
         self.pipe.text_encoder.cpu()
+        self.pipe.text_encoder_2.cpu()
+        self.pipe.text_encoder_3.cpu()
 
-        return prompt_embeds,text_ids
-
-    def _transformer(self,hidden_states,timestep,encoder_hidden_states,txt_ids):
-        """klein's transformer on FINEdits' 4D latents: packed into tokens, timestep in [0, 1]."""
-        b, c, h, w = hidden_states.shape
-        out = self.pipe.transformer(
-            hidden_states = self.pipe._pack_latents(hidden_states),
-            timestep = timestep / 1000,
-            guidance = None,
-            encoder_hidden_states = encoder_hidden_states,
-            txt_ids = txt_ids,
-            img_ids = self.latent_ids,
-            return_dict = False,
-        )[0]
-        return out.permute(0, 2, 1).reshape(b, c, h, w)
-
+        return prompt_embeds,pooled_prompt_embeds
+    
     def _plug_attn_map_hook(self,block_idx):
         def get_attn_maps_hook(model,args,kwargs,output):
             hidden_states = kwargs["hidden_states"]
@@ -156,7 +135,7 @@ class FINEditsKlein:
                 value = torch.cat([value, encoder_hidden_states_value_proj], dim=2)
 
             dtype = query.dtype
-            attention_scores = head_dim ** -0.5 * (query @ key.transpose(-1, -2))
+            attention_scores = model.scale * (query @ key.transpose(-1, -2))
             attention_probs = attention_scores.softmax(dim=-1)
             del attention_scores
             attention_probs = attention_probs[1].to(dtype)
@@ -176,30 +155,29 @@ class FINEditsKlein:
             latent,
             t,
             prompt_embeds,
-            text_ids,
+            pooled_prompt_embeds,
             indexes,
             kernel_size,
             do_gaussian_blur
         ):
         model_input = torch.cat([latent]*2)
         timestep = t.expand(model_input.shape[0])
-        _ = self._transformer(
+        _ = self.pipe.transformer(
             hidden_states = model_input,
             timestep = timestep,
             encoder_hidden_states = prompt_embeds,
-            txt_ids = text_ids
-        )
+            pooled_projections = pooled_prompt_embeds
+        )[0]
         attn = self.attn["attn"]
         self._remove_hooks()
-        # One token per latent position here (SD3: 2x2 patches), so the map is already latent-sized.
-        h, w = latent.shape[-2:]
         if len(indexes) == 1:
-            start = indexes[0] + h*w + PROMPT_OFFSET
-            map = attn[:,:h*w,start].mean(0).reshape(h,w).float()
+            start = indexes[0] + 4096+ 77
+            map = attn[:,:4096,start].mean(0).reshape(64,64).float()
         else:
-            start = indexes[0] + h*w + PROMPT_OFFSET
-            end = indexes[-1] + h*w + PROMPT_OFFSET
-            map = attn[:,:h*w,start:end+1].mean([0,-1]).squeeze().reshape(h,w).float()
+            start = indexes[0] + 4096 + 77
+            end = indexes[-1] + 4096 + 77
+            map = attn[:,:4096,start:end+1].mean([0,-1]).squeeze().reshape(64,64).float()
+        map = F.interpolate(map.unsqueeze(0).unsqueeze(0), size=(128,128),mode="bilinear").squeeze(0).squeeze(0)
         mask = kmeans_mask(map)
         mask = F.max_pool2d(mask.unsqueeze(0).unsqueeze(0),kernel_size=kernel_size, stride=1, padding=kernel_size//2).squeeze()
         if do_gaussian_blur:
@@ -217,39 +195,37 @@ class FINEditsKlein:
         num_inversion_steps = 50,
         fine_tune = True,
         lr = 5e-5,
-        cfg = 4,
+        cfg = 7,
         mask = None
     ):
         # The previous image's inversion is void from here on, also if this run is cut short.
         self.__dict__.pop("zts_ref", None)
         # Latent-sized, 1 where edit() may change the image; None for everywhere.
         self.mask = mask
-        prompt_embeds,text_ids = self._prepare_prompt_embeds(
+        prompt_embeds,pooled_prompt_embeds = self._prepare_prompt_embeds(
             prompt
         )
         self.z0 = self._prepare_z0(img)
 
         if fine_tune:
             self._reset_transformer()
-            # Activations of 25 blocks over ~4.6k tokens don't fit next to the weights otherwise.
-            self.pipe.transformer.enable_gradient_checkpointing()
-            if DEVICE == "cuda" and torch.cuda.get_device_properties(0).total_memory >= FULL_FINETUNE_MIN_VRAM:
+            if DEVICE == "cuda":
                 import bitsandbytes as bnb  # CUDA-only; plain Adam elsewhere
                 self.pipe.transformer.requires_grad_(True)
                 optimizer = bnb.optim.Adam8bit(self.pipe.transformer.parameters(),lr=lr)
             else:
-                # Full fine-tuning doesn't fit (MPS's unified memory, GPUs under 40 GB): train a
-                # LoRA adapter on every projection of both block kinds instead.
+                # Full-parameter fine-tuning's fp32 optimizer state exhausts unified
+                # memory and crashes the host on MPS; train a rank-16 LoRA adapter instead.
                 from peft import LoraConfig
                 self.pipe.transformer.requires_grad_(False)
                 self.pipe.transformer.add_adapter(LoraConfig(
-                    r=LORA_RANK,
-                    lora_alpha=LORA_RANK,
-                    target_modules=LORA_TARGETS,
+                    r=2,
+                    lora_alpha=2,
+                    target_modules=["to_q", "to_k", "to_v", "to_out.0"],
                 ))
                 optimizer = torch.optim.Adam(
                     [p for p in self.pipe.transformer.parameters() if p.requires_grad],
-                    lr=LORA_LR,
+                    lr=lr,
                 )
             optimizer.zero_grad()
             z0 = torch.cat([self.z0]*batch_size)
@@ -261,12 +237,12 @@ class FINEditsKlein:
                     sigmas = sigmas.view(batch_size,1,1,1)
                     noised_latents = (1.0 - sigmas) * z0 + sigmas * noise
                     target_vf = noise - z0
-                    predicted_vf = self._transformer(
+                    predicted_vf = self.pipe.transformer(
                             hidden_states = noised_latents,
                             timestep = t,
-                            encoder_hidden_states = prompt_embeds[1:],
-                            txt_ids = text_ids
-                    )
+                            encoder_hidden_states = prompt_embeds[1],
+                            pooled_projections = pooled_prompt_embeds[1]
+                    )[0]
                     loss = torch.nn.functional.mse_loss(predicted_vf, target_vf)
                     loss.backward()
 
@@ -276,11 +252,7 @@ class FINEditsKlein:
 
         zts = [self.z0]
         self.num_inversion_steps = num_inversion_steps
-        # klein's own schedule (pipeline_flux2_klein): resolution-dependent shift.
-        self.pipe.scheduler.set_timesteps(
-            sigmas=np.linspace(1.0, 1 / num_inversion_steps, num_inversion_steps),
-            mu=compute_empirical_mu(image_seq_len=self.latent_ids.shape[1], num_steps=num_inversion_steps),
-        )
+        self.pipe.scheduler.set_timesteps(self.num_inversion_steps)
         self.timesteps = self.pipe.scheduler.timesteps.to(DEVICE)
         self.sigmas = self.pipe.scheduler.sigmas
         self.inversion_timesteps = torch.cat([torch.tensor([0.0],device=DEVICE),self.timesteps.flip(0)[:-1]])
@@ -291,12 +263,12 @@ class FINEditsKlein:
         for i,t in enumerate(ptqdm(self.inversion_timesteps, "Inverting")):
             model_input = torch.cat([latent]*2) if do_cfg else latent
             timestep = t.expand(model_input.shape[0])
-            vf_pred = self._transformer(
+            vf_pred = self.pipe.transformer(
                 hidden_states = model_input,
                 timestep = timestep,
-                encoder_hidden_states = prompt_embeds if do_cfg else prompt_embeds[1:],
-                txt_ids = text_ids
-            )
+                encoder_hidden_states = prompt_embeds if do_cfg else prompt_embeds[1],
+                pooled_projections = pooled_prompt_embeds if do_cfg else pooled_prompt_embeds[1]
+            )[0]
             if do_cfg:
                 vf_pred_neg, vf_pred_prior = vf_pred.chunk(2)
                 vf_pred = vf_pred_neg + cfg*(vf_pred_prior-vf_pred_neg)
@@ -316,12 +288,12 @@ class FINEditsKlein:
             num_skipped_steps=5,
             kernel_size=15,
             remove=True,
-            block_idx=2,  # of klein's 5 double-stream blocks, the ones with separate text/image projections
+            block_idx=10,
             show_mask=True,
             idx_t_mask = None,
             do_gaussian_blur = True,
             pasting_cutoff = 0,
-            cfg = 4,
+            cfg = 7,
             do_masking = False
         ):
 
@@ -333,7 +305,7 @@ class FINEditsKlein:
         do_cfg = cfg > 1
 
         self.last_num_skipped_steps = num_skipped_steps
-        prompt_embeds,text_ids = self._prepare_prompt_embeds(prompt,neg_prompt)
+        prompt_embeds,pooled_prompt_embeds = self._prepare_prompt_embeds(prompt,neg_prompt) 
         timesteps = self.timesteps[num_skipped_steps:]
         sigmas = self.sigmas[num_skipped_steps:]
         zts_ref = self.zts_ref[num_skipped_steps:]        
@@ -343,7 +315,7 @@ class FINEditsKlein:
             if remove:
                 zt_for_mask = self.zts_ref[idx_t_mask]
                 t = self.timesteps[idx_t_mask]
-                prompt_embeds_for_mask, text_ids_for_mask = self._prepare_prompt_embeds(self.prev_prompt,neg_prompt)
+                prompt_embeds_for_mask, pooled_prompt_embeds_for_mask = self._prepare_prompt_embeds(self.prev_prompt,neg_prompt) 
                 indexes = self._get_indexes(self.prev_prompt,concept)
                 self._plug_attn_map_hook(block_idx)
             else:
@@ -351,31 +323,31 @@ class FINEditsKlein:
                 for i,t in enumerate(timesteps[:idx_t_mask-num_skipped_steps]):
                     model_input = torch.cat([latent]*2) if do_cfg else latent
                     timestep = t.expand(model_input.shape[0])
-                    vf_pred = self._transformer(
+                    vf_pred = self.pipe.transformer(
                             hidden_states = model_input,
                             timestep = timestep,
-                            encoder_hidden_states = prompt_embeds if do_cfg else prompt_embeds[1:],
-                            txt_ids = text_ids
-                    )
+                            encoder_hidden_states = prompt_embeds,
+                            pooled_projections = pooled_prompt_embeds
+                    )[0]
                     if do_cfg:
                         vf_pred_neg, vf_pred_prior = vf_pred.chunk(2)
                         vf_pred = vf_pred_neg + cfg*(vf_pred_prior-vf_pred_neg)
                     latent += (sigmas[i+1]-sigmas[i])*vf_pred
                 t = timesteps[idx_t_mask-num_skipped_steps]
                 zt_for_mask = latent.clone()
-                prompt_embeds_for_mask, text_ids_for_mask = prompt_embeds, text_ids
+                prompt_embeds_for_mask, pooled_prompt_embeds_for_mask = prompt_embeds, pooled_prompt_embeds 
                 indexes = self._get_indexes(prompt,concept)
                 self._plug_attn_map_hook(block_idx)
             mask = self._compute_mask(
                 latent=zt_for_mask,
                 t=t,
                 prompt_embeds=prompt_embeds_for_mask,
-                text_ids=text_ids_for_mask,
+                pooled_prompt_embeds=pooled_prompt_embeds_for_mask,
                 indexes=indexes,
                 kernel_size=kernel_size,
                 do_gaussian_blur=do_gaussian_blur
             )
-            del prompt_embeds_for_mask, text_ids_for_mask
+            del prompt_embeds_for_mask, pooled_prompt_embeds_for_mask
             if show_mask:
                 import matplotlib.pyplot as plt
                 plt.imshow(mask.float().cpu())
@@ -386,12 +358,12 @@ class FINEditsKlein:
         for i,t in enumerate(ptqdm(timesteps, "Editing")):
             model_input = torch.cat([latent]*2) if do_cfg else latent
             timestep = t.expand(model_input.shape[0])
-            vf_pred = self._transformer(
+            vf_pred = self.pipe.transformer(
                     hidden_states = model_input,
                     timestep = timestep,
                     encoder_hidden_states = prompt_embeds if do_cfg else prompt_embeds[1:],
-                    txt_ids = text_ids
-            )
+                    pooled_projections = pooled_prompt_embeds if do_cfg else pooled_prompt_embeds[1:]
+            )[0]
             if do_cfg:
                 vf_pred_neg, vf_pred_prior = vf_pred.chunk(2)
                 vf_pred = vf_pred_neg + cfg*(vf_pred_prior-vf_pred_neg)
@@ -406,13 +378,10 @@ class FINEditsKlein:
         self.tmp_prompt = prompt
 
         self.pipe.vae.to(DEVICE)
-        latents_bn_mean = self.pipe.vae.bn.running_mean.view(1, -1, 1, 1).to(latent.device, latent.dtype)
-        latents_bn_std = torch.sqrt(self.pipe.vae.bn.running_var.view(1, -1, 1, 1) + self.pipe.vae.config.batch_norm_eps).to(
-            latent.device, latent.dtype
-        )
-        latents_rescaled = self.pipe._unpatchify_latents(latent * latents_bn_std + latents_bn_mean)
+        image_processor = VaeImageProcessor(vae_scale_factor=8, vae_latent_channels=16)
+        latents_rescaled = (latent / self.pipe.vae.config.scaling_factor) + self.pipe.vae.config.shift_factor
         image = self.pipe.vae.decode(latents_rescaled, return_dict=False)[0]
-        edited = self.pipe.image_processor.postprocess(image, output_type='pil')[0]
+        edited = image_processor.postprocess(image, output_type='pil')[0] 
         self.pipe.vae.cpu()
 
         return edited   

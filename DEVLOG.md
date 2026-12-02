@@ -7,7 +7,7 @@
   fp32 doubled the resident footprint and OOM'd unified memory. The MPS "gibberish"
   was never bf16 — it was the fp16 autocast in flux2klein (see below).
 
-### finedits.py — edit-mode training (fb2556b)
+### flowid.py — edit-mode training (fb2556b)
 - bitsandbytes Adam8bit is CUDA-only. The old MPS fallback (full-param torch.optim.Adam)
   needs ~16 GB of fp32 optimizer state and crashes the host.
 - Now: freeze the transformer, train a rank-2 peft LoRA (to_q/k/v/out) with plain Adam.
@@ -188,7 +188,7 @@ Make the app distributable as a native installer (.deb, .exe, .dmg) while keepin
 - Added `/health` endpoint returning `{"status": "ready"}` once the model is loaded
 - Model loading moved into a FastAPI `lifespan` startup handler
 - `UPLOAD_FOLDER` uses `tempfile` for predictable paths when running as a sidecar
-- `finedits.py` untouched
+- `flowid.py` untouched
 - Dependencies managed with `uv` (`pyproject.toml` replaces `requirement.txt`)
 
 ### Frontend (`client/src/`)
