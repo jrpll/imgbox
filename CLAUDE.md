@@ -236,12 +236,13 @@ Commands exposed via `invoke`: `get_server_config` (the only one the frontend cu
 
 ## SAM3 (sam3_segmenter.py)
 
-The `sam3` package is **not vendored and not a pip dependency** — `sam3_segmenter.py` puts
-`SAM3_PKG` on `sys.path` and loads the checkpoint at `SAM3_CKPT` (both env-overridable;
-they default to `/home_pers/jripoll/flux2-sde-sampling`). If the checkpoint is missing the
-builder falls back to downloading `facebook/sam3` from HuggingFace. Its Python deps
-(`eva-decord`, `einops`, `ftfy`, `iopath`, `pycocotools`, `setuptools<81` for `pkg_resources`)
-*are* in `server/pyproject.toml`, since sam3 imports them at module scope.
+The `sam3` package is a git dependency in `server/pyproject.toml`, pinned to an upstream
+commit. Its own pins (`numpy<2`, `ftfy==6.1.1`) are overridden in `[tool.uv]`: it runs fine
+on the project's versions. `sam3_segmenter.py` loads the checkpoint at `SAM3_CKPT`
+(env-overridable); if it is missing the builder falls back to downloading `facebook/sam3`
+from HuggingFace. The deps sam3 imports at module scope without declaring them
+(`eva-decord`, `einops`, `pycocotools`, `setuptools<81` for `pkg_resources`) are in
+`server/pyproject.toml` too.
 
 `model.inst_interactive_predictor` is the point-prompt head, but it has **no backbone of its
 own** — `build_tracker` is called with `with_backbone=False`, so `predictor.set_image()` raises

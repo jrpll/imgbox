@@ -36,7 +36,9 @@ dependencies = [
     "setuptools<81",
     "eva-decord>=0.6.1",
     "opencv-python-headless>=4.8,<5",
+    "sam3 @ git+https://github.com/facebookresearch/sam3@31cb7e624e4fe95301b1be1d4e809111593d2e45",
 ]
 
 [tool.uv]
 exclude-dependencies = ["opencv-python"]
+override-dependencies = ["numpy>=2", "ftfy>=6.3.1"]

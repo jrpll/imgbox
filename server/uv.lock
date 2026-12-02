@@ -23,6 +23,10 @@ resolution-markers = [
 ]
 
 [manifest]
+overrides = [
+    { name = "ftfy", specifier = ">=6.3.1" },
+    { name = "numpy", specifier = ">=2" },
+]
 excludes = ["opencv-python"]
 
 [[package]]
@@ -1946,6 +1950,21 @@ wheels = [
 ]
 
 [[package]]
+name = "sam3"
+version = "0.1.0"
+source = { git = "https://github.com/facebookresearch/sam3?rev=31cb7e624e4fe95301b1be1d4e809111593d2e45#31cb7e624e4fe95301b1be1d4e809111593d2e45" }
+dependencies = [
+    { name = "ftfy" },
+    { name = "huggingface-hub" },
+    { name = "iopath" },
+    { name = "numpy" },
+    { name = "regex" },
+    { name = "timm" },
+    { name = "tqdm" },
+    { name = "typing-extensions" },
+]
+
+[[package]]
 name = "scikit-image"
 version = "0.26.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2184,6 +2203,7 @@ dependencies = [
     { name = "pylance" },
     { name = "python-multipart" },
     { name = "qwen-vl-utils" },
+    { name = "sam3" },
     { name = "scikit-learn" },
     { name = "sentencepiece" },
     { name = "setuptools" },
@@ -2219,6 +2239,7 @@ requires-dist = [
     { name = "pylance", specifier = ">=6.0.1" },
     { name = "python-multipart", specifier = ">=0.0.22" },
     { name = "qwen-vl-utils", specifier = ">=0.0.14" },
+    { name = "sam3", git = "https://github.com/facebookresearch/sam3?rev=31cb7e624e4fe95301b1be1d4e809111593d2e45" },
     { name = "scikit-learn", specifier = ">=1.8.0" },
     { name = "sentencepiece", specifier = ">=0.2.1" },
     { name = "setuptools", specifier = "<81" },

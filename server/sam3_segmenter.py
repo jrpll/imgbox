@@ -1,6 +1,5 @@
 import hashlib
 import os
-import sys
 
 import numpy as np
 import torch
@@ -8,8 +7,7 @@ from PIL import Image, ImageDraw
 
 from device import DEVICE
 
-# The sam3 package and its checkpoint live outside this repo.
-SAM3_PKG = os.getenv("SAM3_PKG", "/home_pers/jripoll/flux2-sde-sampling")
+# A local checkpoint, if any; otherwise the builder fetches facebook/sam3 from the hub.
 SAM3_CKPT = os.getenv("SAM3_CKPT", "/home_pers/jripoll/flux2-sde-sampling/sam3/sam3.pt")
 
 
@@ -17,8 +15,6 @@ class Sam3Segmenter:
     """SAM3's interactive point predictor, with the image embedding cached across clicks."""
 
     def __init__(self):
-        if SAM3_PKG not in sys.path:
-            sys.path.insert(0, SAM3_PKG)
         from sam3.model_builder import build_sam3_image_model
         from sam3.model.sam3_image_processor import Sam3Processor
 
