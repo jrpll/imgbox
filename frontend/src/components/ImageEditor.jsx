@@ -7,6 +7,7 @@ import { loadState, saveState, updateState, clearState } from '../lib/persist';
 import HistoryStrip from './HistoryStrip';
 import ModelsPanel from './ModelsPanel';
 import editMode from './modes/Edit';
+import editKleinMode from './modes/EditKlein';
 import removeBackgroundMode from './modes/RemoveBackground';
 import sam3Mode from './modes/Sam3';
 import flux2KleinMode from './modes/Flux2Klein';
@@ -16,6 +17,7 @@ import identityMode from './modes/Identity';
 
 const MODES = {
   'edit': editMode,
+  'edit-klein': editKleinMode,
   'remove-background': removeBackgroundMode,
   'sam3': sam3Mode,
   'flux2klein': flux2KleinMode,

@@ -41,7 +41,7 @@ MODELS = {
     # Its text encoder also serves the fast mode, whose own repo is fetched without one.
     "flux2-klein-base": {
         "label": "FLUX.2 [klein] base 4B",
-        "modes": ["flux2klein", "flux2klein-fast", "sdedit"],
+        "modes": ["flux2klein", "flux2klein-fast", "sdedit", "edit-klein"],
         "gb": 16.0,
         "repo": "black-forest-labs/FLUX.2-klein-base-4B",
         "allow": _PIPELINE + ["text_encoder/*"],

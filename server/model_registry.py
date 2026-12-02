@@ -10,6 +10,7 @@ class ModelRegistry:
     def __init__(self):
         self._loaders = {
             'edit': self._load_edit,
+            'edit-klein': self._load_edit_klein,
             'remove-background': self._load_remove_background,
             'flux2klein': self._load_flux2klein,
             'flux2klein_pe': self._load_flux2klein_pe,
@@ -53,6 +54,18 @@ class ModelRegistry:
             token=os.getenv("HUGGING_FACE_TOKEN")
         )
         image_editor = FINEdits(pipe)
+        return image_editor
+
+    def _load_edit_klein(self):
+        # Whole pipeline, kept on the CPU like SD3's for FINEdits: it moves the parts it needs.
+        from diffusers import Flux2KleinPipeline
+        from finedits_klein import FINEditsKlein
+        pipe = Flux2KleinPipeline.from_pretrained(
+            "black-forest-labs/FLUX.2-klein-base-4B",
+            torch_dtype=DTYPE,
+            token=os.getenv("HUGGING_FACE_TOKEN")
+        )
+        image_editor = FINEditsKlein(pipe)
         return image_editor
 
     def _load_flux2klein(self):

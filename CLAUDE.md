@@ -54,6 +54,7 @@ frontend/src/
 │   ├── HistoryStrip.jsx     # Thumbnails of a mode's past results, under the result card
 │   └── modes/
 │       ├── Edit.jsx             # 'edit': two-step FINEdits flow (train+invert, then slider edits)
+│       ├── EditKlein.jsx        # 'edit-klein': Edit.jsx on FLUX.2 klein base (/generate-klein, /edit-klein)
 │       ├── Flux2Klein.jsx       # 'flux2klein': prompt + optional reference images
 │       ├── Identity.jsx         # 'identity': batch face embedding; its Result is the faces
 │       │                          table (search, view / match / delete) and their overlays
@@ -72,6 +73,7 @@ server/
 ├── app.py                   # All FastAPI routes + SPA static mount
 ├── model_registry.py        # Single-slot GPU model cache (see below)
 ├── finedits.py              # FINEdits class — SD3 edit pipeline
+├── finedits_klein.py        # FINEditsKlein — finedits.py ported to FLUX.2 klein base 4B (see below)
 ├── flux2klein_vp.py         # Vendored/modified diffusers Flux2 Klein pipeline (VP-SDE sampler;
 │                              `init_image` + `strength` start it part-way, for SDEdit)
 ├── identity.py              # Face detection + embedding model (insightface/ONNX)
@@ -143,7 +145,7 @@ To add a mode: drop a new file under `components/modes/`, register it in the `MO
 
 ### Model registry (server)
 
-`model_registry.py` holds **one model on the GPU at a time** ('edit', 'flux2klein', 'identity', 'remove-background', 'sam3'). `registry.acquire(name)` unloads the current model and loads the requested one. Consequences:
+`model_registry.py` holds **one model on the GPU at a time** ('edit', 'edit-klein', 'flux2klein', 'identity', 'remove-background', 'sam3'). `registry.acquire(name)` unloads the current model and loads the requested one. Consequences:
 
 - Switching modes evicts the FINEdits instance, destroying the fine-tuned transformer + `zts_ref` — a subsequent `/edit` hits a fresh instance and 500s. The frontend's `restoreState` asks `/health` (`trained`) every time the mode is opened, so the slider step is only offered while that state exists.
 - The lock only guards load/swap, not use. What keeps two requests off the GPU at once is `jobs.py`: every ML route queues its work there, and a single worker thread runs the queue in order.
@@ -179,6 +181,7 @@ The fine-tuned transformer state persists in memory between `/generate` and subs
 |---|---|---|
 | `POST /generate` | multipart: `image` (EXIF-rotated, then resized to ~1 MP at its own aspect ratio, sides multiples of 16), `text1`, `text2`, `num_train_steps`, `num_inversion_steps`, `cfg?` | JPEG blob |
 | `POST /edit` | multipart: `slider` (0–1), `text1`, `text2`, `neg_prompt?`, `cfg?` | JPEG blob |
+| `POST /generate-klein`, `POST /edit-klein` | as `/generate`, `/edit` (mask resized to the /16 latent grid; CFG 4) | JPEG blob — FlowID klein |
 | `POST /sdedit` | multipart: `image` (the photo with the strokes painted on — the client composes it; resized to ~1 MP like `/generate`), `prompt?`, `strength` (0–1, the noise level), `num_inference_steps?`, `seed?` | JPEG blob |
 | `POST /flux2klein` | multipart: `images[]?`, `prompt`, `num_inference_steps?`, `diffusion_coefficient?`, `num_images_per_prompt?`, `seed?`, `width?`, `height?` | `{ images: [base64 JPEG, …] }` |
 | `POST /identity` | multipart: `images[]`, `caption?` | `{ processed, faces_found, skipped, ids }` |
@@ -203,6 +206,17 @@ Every ML route takes `?job=1` (see Job queue). A failure of the work comes back 
 Result images get imgbox EXIF tags (Software + DateTime) via `_save_with_exif`.
 
 ---
+
+## FlowID klein (finedits_klein.py, modes/EditKlein.jsx)
+
+`finedits.py` copied verbatim and ported to `Flux2KleinPipeline` (base 4B, whole pipeline on the
+CPU, parts moved in as FINEdits does): latents stay 4D (patchified + batch-normed,
+B×128×H/16×W/16) so FINEdits' loops and masks are unchanged, and `_transformer` packs them into
+tokens with their position ids and passes the timestep in [0, 1]. The schedule is klein's
+(`compute_empirical_mu` shift), CFG is 4. Training uses gradient checkpointing; with less than
+`FULL_FINETUNE_MIN_VRAM` (40 GB) it trains a LoRA (`LORA_RANK`, `LORA_LR`, every projection of
+both block kinds) instead of the full 3.9B weights with 8-bit Adam (~22 GB before activations).
+The two FlowID modes share `/health`'s `trained`, so each `restoreState` also checks `model`.
 
 ## SDEdit (modes/SDEdit.jsx, `/sdedit`)
 

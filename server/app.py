@@ -255,6 +255,85 @@ async def edit(
 
     return await jobs.respond(_run, job)
 
+
+# FlowID on FLUX.2 [klein] base 4B: /generate and /edit with the 'edit-klein' model, whose
+# latent grid is /16 (VAE /8, 2x2 patchified) and whose base model runs CFG at 4.
+@app.post("/generate-klein")
+async def generate_klein(
+    image: UploadFile = File(...),
+    text1: str = Form(""),
+    text2: str = Form(""),
+    num_train_steps: int = Form(100),
+    num_inversion_steps: int = Form(50),
+    cfg: bool = Form(True),
+    job: bool = False,
+):
+    contents = await image.read()
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(image.filename or "img.jpg")[1])
+    tmp.write(contents)
+    tmp.close()
+
+    upload = ImageOps.exif_transpose(Image.open(tmp.name))
+    pil_image = _fit_1mp(upload.convert("RGB"))
+    # Transparency marks the area to edit, as in /generate.
+    alpha = upload.convert("RGBA").getchannel("A") if upload.has_transparency_data else None
+    if alpha is not None and alpha.getextrema()[0] < 255:
+        alpha = alpha.resize((pil_image.width // 16, pil_image.height // 16))
+    else:
+        alpha = None
+    os.unlink(tmp.name)
+
+    neg_prompt = text1.replace(text2, "").strip(", ")
+
+    print(f"generate-klein: text1={text1!r}  text2={text2!r}  neg={neg_prompt!r}  train_steps={num_train_steps}  inv_steps={num_inversion_steps}  cfg={cfg}  masked={alpha is not None}")
+
+    # cfg off: cond passes only, in the inversion and in the generation alike.
+    guidance = 4 if cfg else 1
+
+    def _run():
+        image_editor = registry.acquire('edit-klein')
+        image_editor.ft_invert(
+            img=pil_image,
+            prompt=text1,
+            num_train_steps=num_train_steps,
+            fine_tune=True,
+            num_inversion_steps=num_inversion_steps,
+            cfg=guidance,
+            mask=None if alpha is None else 1 - to_tensor(alpha).to(DEVICE, DTYPE),
+        )
+        return _image_response(image_editor.edit(prompt=text2, neg_prompt=neg_prompt, cfg=guidance), "JPEG")
+
+    return await jobs.respond(_run, job)
+
+
+@app.post("/edit-klein")
+async def edit_klein(
+    slider: float = Form(0.9),
+    text1: str = Form(""),
+    text2: str = Form(""),
+    neg_prompt: str = Form(""),
+    cfg: bool = Form(True),
+    job: bool = False,
+):
+    if not neg_prompt:
+        neg_prompt = text1.replace(text2, "").strip(", ")
+    print(f"edit-klein: slider={slider} neg={neg_prompt!r} cfg={cfg}")
+
+    def _run():
+        image_editor = registry.acquire('edit-klein')
+        num_inversion_steps = image_editor.num_inversion_steps
+        num_skipped_steps = num_inversion_steps - int(slider * num_inversion_steps)
+        edited = image_editor.edit(
+            prompt=text2,
+            neg_prompt=neg_prompt,
+            num_skipped_steps=num_skipped_steps,
+            cfg=4 if cfg else 1,
+        )
+        return _image_response(edited, "JPEG")
+
+    return await jobs.respond(_run, job)
+
 @app.post("/flux2klein")
 async def flux2klein(
     images: list[UploadFile] | None = File(None),

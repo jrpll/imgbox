@@ -204,6 +204,7 @@ export default {
   canSubmit,
   // Step 2 opens once there is a fine-tuned model to edit with.
   steps: [{ label: 'edit.step.training' }, { label: 'edit.step.edit', enabled: (state) => state.trained }],
-  // The slider needs the fine-tuned transformer + inversion, which only live in server RAM.
-  restoreState: (state, health) => (health.trained ? state : { ...state, step: 1, trained: false }),
+  // The slider needs the fine-tuned transformer + inversion, which only live in server RAM —
+  // and in this mode's model: the other FlowID's training sets `trained` too.
+  restoreState: (state, health) => (health.trained && health.model === 'edit' ? state : { ...state, step: 1, trained: false }),
 };
