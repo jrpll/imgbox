@@ -26,6 +26,11 @@ class Sam3Segmenter:
             device=DEVICE,
             enable_inst_interactivity=True,
         )
+        # Building the point predictor switches bf16 autocast on and never off ("keep using for
+        # the entire model process", sam3_tracking_predictor.py). It is thread-wide, and this is
+        # the job worker every model runs on: left on, RMBG etc. would run in bf16 after SAM3.
+        # Switched off here; SAM3's own calls get it back through the decorators below.
+        self.model.inst_interactive_predictor.bf16_context.__exit__(None, None, None)
         self.processor = Sam3Processor(self.model, device=DEVICE)
         self._digest = None
         self._state = None
@@ -39,6 +44,7 @@ class Sam3Segmenter:
         return self._state
 
     @torch.inference_mode()
+    @torch.autocast(device_type=DEVICE, dtype=torch.bfloat16)
     def mask(self, image: Image.Image, points, labels, additive=False) -> np.ndarray:
         """points: normalized (x, y) in [0, 1]. labels: 1 = select, 0 = exclude.
 
@@ -62,19 +68,17 @@ class Sam3Segmenter:
         return masks[int(np.argmax(ious))].astype(bool)
 
     @torch.inference_mode()
+    # The vision backbone's FlashAttention-3 kernel returns bf16 whatever it is fed
+    # (sam3/perflib/fa3.py), while every parameter is fp32 — so without autocast the
+    # grounding head's LayerNorm sees bf16 activations against an fp32 weight and raises.
+    @torch.autocast(device_type=DEVICE, dtype=torch.bfloat16)
     def mask_from_text(self, image: Image.Image, text: str) -> np.ndarray:
         """Union of every instance of `text` the grounding head finds — 'remove all X'.
 
         Empty when nothing clears the confidence threshold, which cuts nothing out.
         """
         state = self._image_state(image)
-        # The vision backbone's FlashAttention-3 kernel returns bf16 whatever it is fed
-        # (sam3/perflib/fa3.py), while every parameter is fp32 — so the grounding head's
-        # LayerNorm sees bf16 activations against an fp32 weight and raises. SAM3's own
-        # video predictor sidesteps this by running the model under bf16 autocast; the
-        # point head needs no such thing, its decoder is fed through predict_inst.
-        with torch.autocast(device_type=DEVICE, dtype=torch.bfloat16):
-            state = self.processor.set_text_prompt(prompt=text, state=state)
+        state = self.processor.set_text_prompt(prompt=text, state=state)
         masks = state["masks"]
         if masks.shape[0] == 0:
             return np.zeros((image.height, image.width), dtype=bool)
