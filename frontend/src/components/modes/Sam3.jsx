@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react';
-import { flushSync } from 'react-dom';
 import { X, ArrowUUpLeft, Trash, Eraser, Eye, Image as ImageIcon } from '@phosphor-icons/react';
 import { apiPost } from '../../lib/api';
 import { useLang } from '../../lib/i18n';
@@ -7,7 +6,7 @@ import ImageDropZone from '../ImageDropZone';
 
 const initialState = { points: [], labels: [], preserve: false, additive: false, erase: [], text: '' };
 
-function Inputs({ state, setState, images, setImages, onZoom, onResult, onError, onRun, loaded }) {
+function Inputs({ state, setState, images, setImages, onZoom, onResult, onError }) {
   const { t } = useLang();
 
   // Clicking needs no Run step: every point re-cuts the image and pushes the result up.
@@ -45,16 +44,8 @@ function Inputs({ state, setState, images, setImages, onZoom, onResult, onError,
 
       <div className="group flex flex-col gap-1.5">
         <span className="text-xs text-gray-400 group-hover:text-gray-600 dark:group-hover:text-gray-300">{t('sam3.preserve')}</span>
-        {/* Clicks re-cut live when it flips; a prompt's cut is made by Run, so run it again —
-            once the flip has rendered, so the run reads it. */}
-        <button
-          type="button"
-          onClick={() => {
-            flushSync(() => set({ preserve: !state.preserve }));
-            if (!state.points.length && loaded) onRun();
-          }}
-          className="self-start"
-        >
+        {/* Clicks only: a prompt always keeps what it names (see submit). */}
+        <button type="button" onClick={() => set({ preserve: !state.preserve })} className="self-start">
           <span className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${state.preserve ? 'bg-[#0ea0ff]' : 'bg-gray-300 dark:bg-zinc-600'}`}>
             <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${state.preserve ? 'translate-x-4' : 'translate-x-0.5'}`} />
           </span>
@@ -356,7 +347,8 @@ async function submit({ images, state, run }) {
   const fd = new FormData();
   fd.append('image', images[0]);
   fd.append('text', state.text);
-  fd.append('preserve', state.preserve);
+  // A prompt names what you want: it is kept, the rest cut away, whatever Preserve says.
+  fd.append('preserve', true);
   const r = await run('/sam3', fd);
   return { blob: await r.blob(), state };
 }

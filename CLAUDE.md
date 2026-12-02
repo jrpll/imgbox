@@ -266,6 +266,16 @@ and the effect that makes the request. Since the overlay is whatever `result` is
 that swaps the image must clear it: the drop zone's `onChange` does, and the shell does not
 restore a result next to an image that was sent in.
 
+The Preserve toggle is for clicks only: a prompt always keeps what it names (`submit` sends
+`preserve=true`).
+
+Building the point predictor enters a bf16 autocast in sam3's own code and never exits it
+(`Sam3TrackerPredictor.__init__`); autocast is per thread, and every model runs on the job
+worker, so `Sam3Segmenter` exits it right after the build and wraps its own calls in a fresh
+`with torch.autocast(...)` — not a decorator, which reuses one instance and leaks on the
+additive recursion. Left on, every model after SAM3 ran in bf16 (RMBG's output then failed
+to convert to an image).
+
 ---
 
 ## Key quirks to remember

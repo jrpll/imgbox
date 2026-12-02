@@ -29,8 +29,8 @@ class Sam3Segmenter:
         # Building the point predictor switches bf16 autocast on and never off ("keep using for
         # the entire model process", sam3_tracking_predictor.py). It is thread-wide, and this is
         # the job worker every model runs on: left on, RMBG etc. would run in bf16 after SAM3.
-        # Switched off here; SAM3's own calls get it back through the decorators below.
-        self.model.inst_interactive_predictor.bf16_context.__exit__(None, None, None)
+        # Switched off here; SAM3's own calls switch it on for themselves below.
+        self.model.inst_interactive_predictor.model.bf16_context.__exit__(None, None, None)
         self.processor = Sam3Processor(self.model, device=DEVICE)
         self._digest = None
         self._state = None
@@ -44,7 +44,6 @@ class Sam3Segmenter:
         return self._state
 
     @torch.inference_mode()
-    @torch.autocast(device_type=DEVICE, dtype=torch.bfloat16)
     def mask(self, image: Image.Image, points, labels, additive=False) -> np.ndarray:
         """points: normalized (x, y) in [0, 1]. labels: 1 = select, 0 = exclude.
 
@@ -57,28 +56,31 @@ class Sam3Segmenter:
                 m = self.mask(image, [p], [1])
                 out = out | m if l else out & ~m
             return out
-        state = self._image_state(image)
         scale = np.array(image.size, dtype=np.float32)
-        masks, ious, _ = self.model.predict_inst(
-            state,
-            point_coords=np.array(points, dtype=np.float32) * scale,
-            point_labels=np.array(labels, dtype=np.int32),
-            multimask_output=True,
-        )
+        # A fresh autocast per call, not a decorator: a decorator reuses one instance, and the
+        # additive recursion would re-enter it, overwrite its saved state and leave it on.
+        with torch.autocast(device_type=DEVICE, dtype=torch.bfloat16):
+            state = self._image_state(image)
+            masks, ious, _ = self.model.predict_inst(
+                state,
+                point_coords=np.array(points, dtype=np.float32) * scale,
+                point_labels=np.array(labels, dtype=np.int32),
+                multimask_output=True,
+            )
         return masks[int(np.argmax(ious))].astype(bool)
 
     @torch.inference_mode()
-    # The vision backbone's FlashAttention-3 kernel returns bf16 whatever it is fed
-    # (sam3/perflib/fa3.py), while every parameter is fp32 — so without autocast the
-    # grounding head's LayerNorm sees bf16 activations against an fp32 weight and raises.
-    @torch.autocast(device_type=DEVICE, dtype=torch.bfloat16)
     def mask_from_text(self, image: Image.Image, text: str) -> np.ndarray:
-        """Union of every instance of `text` the grounding head finds — 'remove all X'.
+        """Union of every instance of `text` the grounding head finds.
 
-        Empty when nothing clears the confidence threshold, which cuts nothing out.
+        Empty when nothing clears the confidence threshold.
         """
-        state = self._image_state(image)
-        state = self.processor.set_text_prompt(prompt=text, state=state)
+        # The vision backbone's FlashAttention-3 kernel returns bf16 whatever it is fed
+        # (sam3/perflib/fa3.py), while every parameter is fp32 — so without autocast the
+        # grounding head's LayerNorm sees bf16 activations against an fp32 weight and raises.
+        with torch.autocast(device_type=DEVICE, dtype=torch.bfloat16):
+            state = self._image_state(image)
+            state = self.processor.set_text_prompt(prompt=text, state=state)
         masks = state["masks"]
         if masks.shape[0] == 0:
             return np.zeros((image.height, image.width), dtype=bool)
