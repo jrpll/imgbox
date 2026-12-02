@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 cd "$(dirname "$0")/frontend"
 if ! command -v npm >/dev/null 2>&1; then
-  curl -LsSf https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-  . "$HOME/.nvm/nvm.sh"
-  nvm install --lts
+  curl -LsSf https://deb.nodesource.com/setup_lts.x | bash -
+  apt-get install -y nodejs
 fi
 npm install
 npm run build
